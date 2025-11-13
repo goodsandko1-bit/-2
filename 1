@@ -1,0 +1,214 @@
+<!doctype html>
+
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+  <title>탑승 얼굴 인식 (index.html)</title>
+  <style>
+    body{font-family:system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans KR", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;display:flex;flex-direction:column;align-items:center;gap:12px;padding:12px}
+    video{width:100%;max-width:420px;border-radius:10px;box-shadow:0 6px 18px rgba(0,0,0,0.12)}
+    canvas{display:none}
+    .controls{display:flex;gap:8px;flex-wrap:wrap}
+    button{padding:10px 14px;border-radius:8px;border:1px solid #ddd;background:#fff}
+    #status{min-height:1.2em}
+    #badge{padding:8px 12px;border-radius:999px;background:#0b84ff;color:white;font-weight:700;display:inline-block}
+    .face-box{position:relative}
+    .overlay{position:absolute;left:0;top:0}
+  </style>
+</head>
+<body>
+  <h1>탑승 얼굴 인식 (데모)</h1>
+  <p>카메라로 얼굴을 등록한 뒤 카메라에 얼굴을 가까이 대면 <strong>탑승완료</strong> 메시지가 표시됩니다.</p>  <div class="face-box">
+    <video id="video" playsinline autoplay muted></video>
+    <canvas id="overlay" class="overlay"></canvas>
+  </div>  <div class="controls">
+    <button id="registerBtn">얼굴 등록</button>
+    <button id="clearBtn">등록 초기화</button>
+    <label>카메라: <select id="camSelect"></select></label>
+  </div>  <div id="status">모델을 불러오는 중...</div>
+  <div id="result"></div>  <!-- face-api.js (브라우저용) 사용. 모델 파일은 /models 폴더에 두세요. -->  <script src="https://unpkg.com/face-api.js@0.22.2/dist/face-api.min.js"></script>  <script>
+    // index.html 단일파일 데모
+    // 사용법 요약:
+    // 1) 같은 폴더(or 서버)에 /models 폴더를 만들고 face-api.js 모델 파일들을 넣으세요.
+    //    모델들은 https://github.com/justadudewhohacks/face-api.js/tree/master/weights 에서 받을 수 있습니다.
+    //    필요한 모델: face_recognition_model-weights_manifest.json, face_landmark_68_model, ssd_mobilenetv1_model 등
+    // 2) HTTPS 환경에서 실행하세요 (getUserMedia 제약)
+
+    const video = document.getElementById('video');
+    const overlay = document.getElementById('overlay');
+    const status = document.getElementById('status');
+    const resultDiv = document.getElementById('result');
+    const registerBtn = document.getElementById('registerBtn');
+    const clearBtn = document.getElementById('clearBtn');
+    const camSelect = document.getElementById('camSelect');
+
+    let registeredDescriptors = []; // Float32Array들
+    const STORAGE_KEY = 'registered_face_descriptors_v1';
+
+    // 민감도: 얼굴이 카메라에 '가까이' 있다고 판단할 bounding box area 비율
+    // 값 0.08 ~ 0.18 사이를 시도해보세요 (화면 대비 얼굴 박스 면적)
+    let CLOSE_AREA_THRESHOLD = 0.12;
+
+    async function loadModels(){
+      // 모델들을 /models 경로에서 불러옵니다. (같은 도메인에서 제공되어야 함)
+      const MODEL_URL = './models';
+      status.textContent = '모델 불러오는 중...';
+      await faceapi.nets.ssdMobilenetv1.loadFromUri(MODEL_URL);
+      await faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL);
+      await faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL);
+      status.textContent = '모델 로드 완료. 카메라 설정 중...';
+    }
+
+    async function startCamera(deviceId){
+      const constraints = { video: { facingMode: 'user', width: {ideal: 640}, height: {ideal: 480} } };
+      if (deviceId) constraints.video.deviceId = { exact: deviceId };
+      try{
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        video.srcObject = stream;
+        await video.play();
+        overlay.width = video.videoWidth;
+        overlay.height = video.videoHeight;
+        status.textContent = '카메라 준비 완료';
+        startLoop();
+      }catch(e){
+        status.textContent = '카메라 접근 실패: ' + e.message;
+      }
+    }
+
+    async function enumerateCameras(){
+      try{
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const cams = devices.filter(d => d.kind === 'videoinput');
+        camSelect.innerHTML = '';
+        cams.forEach((c, i) => {
+          const opt = document.createElement('option');
+          opt.value = c.deviceId;
+          opt.textContent = c.label || `Camera ${i+1}`;
+          camSelect.appendChild(opt);
+        });
+        camSelect.onchange = () => {
+          stopStreams();
+          startCamera(camSelect.value);
+        }
+      }catch(e){
+        console.warn('enumerateDevices 실패', e);
+      }
+    }
+
+    function stopStreams(){
+      const s = video.srcObject;
+      if (s){
+        s.getTracks().forEach(t => t.stop());
+        video.srcObject = null;
+      }
+    }
+
+    function saveRegistered(){
+      // descriptors -> 배열로 저장 (각각 Float32Array -> regular array)
+      const arr = registeredDescriptors.map(d => Array.from(d));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(arr));
+    }
+    function loadRegistered(){
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      try{
+        const arr = JSON.parse(raw);
+        registeredDescriptors = arr.map(a => new Float32Array(a));
+        status.textContent = `등록된 얼굴 ${registeredDescriptors.length}개 로드됨`;
+      }catch(e){ console.warn(e); }
+    }
+
+    registerBtn.onclick = async ()=>{
+      status.textContent = '등록중: 얼굴 인식 시도...';
+      const detection = await faceapi.detectSingleFace(video).withFaceLandmarks().withFaceDescriptor();
+      if (!detection){ status.textContent = '얼굴을 찾을 수 없습니다. 얼굴이 잘 보이도록 카메라 가까이에서 정면으로 촬영하세요.'; return; }
+      registeredDescriptors.push(detection.descriptor);
+      saveRegistered();
+      status.textContent = `등록 완료 — 총 ${registeredDescriptors.length}개 등록됨`;
+    };
+
+    clearBtn.onclick = ()=>{
+      registeredDescriptors = [];
+      localStorage.removeItem(STORAGE_KEY);
+      status.textContent = '등록 초기화 완료';
+      resultDiv.innerHTML = '';
+    }
+
+    // 단순 L2 거리로 비교
+    function bestMatch(descriptor){
+      if (registeredDescriptors.length === 0) return {label: 'unknown', distance: Infinity};
+      let best = {index:-1, distance: Infinity};
+      for (let i=0;i<registeredDescriptors.length;i++){
+        const d2 = registeredDescriptors[i];
+        let sum = 0.0;
+        for (let j=0;j<d2.length;j++){
+          const diff = d2[j] - descriptor[j];
+          sum += diff*diff;
+        }
+        const dist = Math.sqrt(sum);
+        if (dist < best.distance){ best = {index:i, distance: dist}; }
+      }
+      return {label: `id-${best.index}`, distance: best.distance};
+    }
+
+    let loopRunning = false;
+    async function startLoop(){
+      if (loopRunning) return;
+      loopRunning = true;
+      const ctx = overlay.getContext('2d');
+      while(loopRunning){
+        overlay.width = video.videoWidth;
+        overlay.height = video.videoHeight;
+        ctx.clearRect(0,0,overlay.width, overlay.height);
+        if (video.readyState >= 2){
+          const detections = await faceapi.detectAllFaces(video).withFaceLandmarks().withFaceDescriptors();
+          if (detections && detections.length>0){
+            const d = detections[0]; // 첫 번째 얼굴만 사용
+            const box = d.detection.box;
+            // 얼굴 박스 그리기
+            ctx.lineWidth = 3;
+            ctx.strokeStyle = '#00FF88';
+            ctx.strokeRect(box.x, box.y, box.width, box.height);
+            // 거리(근접) 판단: 화면에서 얼굴 박스 면적 비율
+            const area = (box.width * box.height) / (overlay.width * overlay.height);
+            const match = bestMatch(d.descriptor);
+            // 인식 임계값: face-api의 일반적인 임계는 0.6 내외
+            const MATCH_THRESHOLD = 0.6;
+            if (match.distance <= MATCH_THRESHOLD && area >= CLOSE_AREA_THRESHOLD){
+              // 탑승완료
+              resultDiv.innerHTML = `<div id="badge">탑승완료</div><div>id: ${match.label} (거리 ${match.distance.toFixed(3)})</div>`;
+            }else if (match.distance <= MATCH_THRESHOLD){
+              resultDiv.innerHTML = `<div>등록자 인식됨 — 카메라에 더 가까이 오세요</div>`;
+            }else{
+              resultDiv.innerHTML = `<div>미등록 얼굴 또는 인식 실패</div>`;
+            }
+            // 면적 디버그 (원하면 주석)
+            // ctx.fillStyle = 'rgba(0,0,0,0.5)';
+            // ctx.fillText('area: '+area.toFixed(3), box.x, box.y-6);
+          }else{
+            resultDiv.innerHTML = `<div>얼굴 없음</div>`;
+          }
+        }
+        await new Promise(r => setTimeout(r, 200));
+      }
+    }
+
+    // 초기화
+    (async ()=>{
+      await loadModels();
+      await enumerateCameras();
+      loadRegistered();
+      // 기본 카메라 시작
+      const cams = camSelect.options;
+      if (cams.length>0){
+        startCamera(cams[0].value);
+      }else{
+        startCamera();
+      }
+    })();
+
+    // 페이지 벗어나면 스트림 중지
+    window.addEventListener('beforeunload', ()=> stopStreams());
+  </script></body>
+</html>
